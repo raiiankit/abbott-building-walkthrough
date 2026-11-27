@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Abbott Building Walkthrough</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  :root {
+    --bg: #0b0d10; --panel: rgba(20,22,26,0.74); --panel-border: rgba(255,255,255,0.14);
+    --fg: #e8eaed; --muted: #9aa4b2; --accent: #5b9bd5; --sky: #bfd4e0;
+    color-scheme: dark;
+  }
+  html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  canvas { display: block; touch-action: none; }
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 14px; background: var(--bg); color: var(--fg);
+    z-index: 20; transition: opacity .35s ease;
+  }
+  #overlay.hide { opacity: 0; pointer-events: none; }
+  #bar { width: 240px; height: 6px; border-radius: 3px; background: #2a2e35; overflow: hidden; }
+  #fill { height: 100%; width: 0%; background: var(--accent); transition: width .15s ease; }
+  #pct { font-size: 13px; color: var(--muted); }
+  #err { color: #e07a7a; font-size: 13px; max-width: 320px; text-align: center; display: none; }
+  #hud {
+    position: fixed; z-index: 10; display: flex; gap: 8px;
+    top: calc(14px + env(safe-area-inset-top, 0px));
+    left: calc(14px + env(safe-area-inset-left, 0px));
+  }
+  .btn {
+    background: var(--panel); color: var(--fg); border: 1px solid var(--panel-border);
+    border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer; backdrop-filter: blur(6px);
+  }
+  .btn.active { background: #3f6fb0; border-color: var(--accent); }
+  #hint {
+    position: fixed; z-index: 10; left: 50%; transform: translateX(-50%);
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    background: var(--panel); color: #c7ccd3; border: 1px solid var(--panel-border);
+    border-radius: 8px; padding: 8px 14px; font-size: 12px; backdrop-filter: blur(6px);
+    white-space: nowrap; max-width: calc(100vw - 32px); overflow: hidden; text-overflow: ellipsis;
+  }
+</style>
+
+</head>
+<body>
+<div id="overlay">
+  <div style="font-size:15px;">Loading building…</div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="pct">0%</div>
+  <div id="err"></div>
+</div>
+<div id="hud">
+  <button class="btn active" id="orbitBtn" type="button">Orbit</button>
+  <button class="btn" id="walkBtn" type="button">Walk</button>
+</div>
+<div id="hint">Orbit: drag to rotate · scroll to zoom</div>
+
+<script src="model-data.js"></script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
+
+const overlay = document.getElementById("overlay");
+const fill = document.getElementById("fill");
+const pct = document.getElementById("pct");
+const err = document.getElementById("err");
+const hint = document.getElementById("hint");
+const orbitBtn = document.getElementById("orbitBtn");
+const walkBtn = document.getElementById("walkBtn");
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xbfd4e0);
+scene.fog = new THREE.Fog(0xbfd4e0, 40, 220);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 1000);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+// No real-time shadow map and no Draco mesh compression: both cost either
+// render performance or an extra runtime fetch for a WASM decoder, and this
+// page has to stay smooth and dependency-free on whatever device someone
+// else opens the link on. Three soft lights from different angles instead,
+// so the building still reads with real shading/depth.
+scene.add(new THREE.HemisphereLight(0xffffff, 0x3a3f33, 1.3));
+const sun = new THREE.DirectionalLight(0xfff4e0, 1.6);
+sun.position.set(30, 50, 20);
+scene.add(sun);
+const rim = new THREE.DirectionalLight(0xdce8ff, 0.5);
+rim.position.set(-25, 20, -15);
+scene.add(rim);
+scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let modelCenter = new THREE.Vector3();
+let modelSize = new THREE.Vector3(10, 3, 10);
+let groundY = 0;
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true;
+orbit.dampingFactor = 0.08;
+orbit.minDistance = 1;
+orbit.maxDistance = 300;
+
+const walk = new PointerLockControls(camera, renderer.domElement);
+const keys = { w: false, a: false, s: false, d: false };
+const walkVelocity = new THREE.Vector3();
+const EYE_HEIGHT = 1.65;
+const WALK_SPEED = 3.2;
+
+let mode = "orbit";
+function setMode(next) {
+  mode = next;
+  orbitBtn.classList.toggle("active", mode === "orbit");
+  walkBtn.classList.toggle("active", mode === "walk");
+  if (mode === "orbit") {
+    walk.unlock();
+    hint.textContent = "Orbit: drag to rotate · scroll to zoom";
+    hint.style.display = "block";
+  } else {
+    camera.position.set(modelCenter.x, groundY + EYE_HEIGHT, modelCenter.z + modelSize.z * 0.3);
+    hint.textContent = "Click to walk · WASD to move · mouse to look · Esc to release";
+    hint.style.display = "block";
+  }
+}
+orbitBtn.addEventListener("click", () => setMode("orbit"));
+walkBtn.addEventListener("click", () => setMode("walk"));
+renderer.domElement.addEventListener("click", () => { if (mode === "walk") walk.lock().catch?.(() => {}); });
+walk.addEventListener("lock", () => { hint.style.display = "none"; });
+walk.addEventListener("unlock", () => { if (mode === "walk") hint.style.display = "block"; });
+
+addEventListener("keydown", (e) => {
+  if (mode !== "walk") return;
+  if (e.code === "KeyW" || e.code === "ArrowUp") keys.w = true;
+  if (e.code === "KeyA" || e.code === "ArrowLeft") keys.a = true;
+  if (e.code === "KeyS" || e.code === "ArrowDown") keys.s = true;
+  if (e.code === "KeyD" || e.code === "ArrowRight") keys.d = true;
+});
+addEventListener("keyup", (e) => {
+  if (e.code === "KeyW" || e.code === "ArrowUp") keys.w = false;
+  if (e.code === "KeyA" || e.code === "ArrowLeft") keys.a = false;
+  if (e.code === "KeyS" || e.code === "ArrowDown") keys.s = false;
+  if (e.code === "KeyD" || e.code === "ArrowRight") keys.d = false;
+});
+
+// The model ships as base64 inside model-data.js (window.__MODEL_B64), not
+// a fetched file — a .glb isn't a type this artifact host serves, and this
+// keeps the whole page self-contained with nothing external to fetch at
+// view time besides the three.js library itself.
+function base64ToArrayBuffer(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  const chunk = 65536;
+  for (let i = 0; i < binary.length; i += chunk) {
+    const end = Math.min(i + chunk, binary.length);
+    for (let j = i; j < end; j++) bytes[j] = binary.charCodeAt(j);
+    pct.textContent = Math.round((end / binary.length) * 60) + "%";
+    fill.style.width = Math.round((end / binary.length) * 60) + "%";
+  }
+  return bytes.buffer;
+}
+
+function onModelReady(gltf) {
+  const root = gltf.scene;
+  scene.add(root);
+
+  const box = new THREE.Box3().setFromObject(root);
+  modelSize = box.getSize(new THREE.Vector3());
+  modelCenter = box.getCenter(new THREE.Vector3());
+  groundY = box.min.y;
+
+  const dist = Math.max(modelSize.x, modelSize.z) * 0.85 + modelSize.y;
+  camera.position.set(modelCenter.x + dist * 0.6, modelCenter.y + dist * 0.45, modelCenter.z + dist * 0.6);
+  orbit.target.copy(modelCenter);
+  orbit.update();
+
+  overlay.classList.add("hide");
+  setTimeout(() => { overlay.style.display = "none"; }, 400);
+  animate();
+}
+
+try {
+  pct.textContent = "Decoding…";
+  const buffer = base64ToArrayBuffer(window.__MODEL_B64);
+  fill.style.width = "70%";
+  pct.textContent = "70%";
+  new GLTFLoader().parse(buffer, "", onModelReady, (e) => {
+    err.style.display = "block";
+    err.textContent = "Could not read the model: " + (e?.message ?? e);
+  });
+} catch (e) {
+  err.style.display = "block";
+  err.textContent = "Could not load the model: " + (e?.message ?? e);
+}
+
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (mode === "orbit") {
+    orbit.update();
+  } else if (walk.isLocked) {
+    const forward = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
+    const strafe = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+    walkVelocity.set(strafe, 0, -forward);
+    if (walkVelocity.lengthSq() > 0) walkVelocity.normalize().multiplyScalar(WALK_SPEED * dt);
+    walk.moveRight(walkVelocity.x);
+    walk.moveForward(-walkVelocity.z);
+    camera.position.y = groundY + EYE_HEIGHT;
+  }
+  renderer.render(scene, camera);
+}
+</script>
+
+</body>
+</html>
